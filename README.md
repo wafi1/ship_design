@@ -35,4 +35,4 @@ Open source, licensed under **LGPL-2.1-or-later**.
 ### Manual (from source)
 
 ```bash
-git clone https://github.com/<your-user>/shipdesign.git
+git clone https://github.com/wafi1/shipdesign.git
