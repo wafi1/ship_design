@@ -18,7 +18,7 @@
     Peter Gottwald
   </maintainer>
 
-  <license file="LICENSE">LGPL-2.1-or-later</license>
+  <license file="LICENSE.txt">LGPL-2.1-or-later</license>
 
   <url type="repository">
     https://github.com/wafi1/ship_design
