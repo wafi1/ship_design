@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<package format="1">
+<package format="1"
+         xmlns="https://wiki.freecad.org/Package_Metadata">
+
   <name>ShipDesign</name>
 
   <description>
@@ -16,9 +18,7 @@
     Peter Gottwald
   </maintainer>
 
-  <license file="LICENSE">
-    LGPL-2.1-or-later
-  </license>
+  <license file="LICENSE">LGPL-2.1-or-later</license>
 
   <url type="repository">
     https://github.com/wafi1/ship_design
@@ -39,4 +39,5 @@
       <icon>resources/icons/shipdesign.svg</icon>
     </workbench>
   </content>
+
 </package>
