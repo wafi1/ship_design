@@ -1,0 +1,28 @@
+
+---
+
+## 4. `package.xml`
+
+Für den FreeCAD Addon-Manager. `<wafi1>` bitte durch deinen GitHub-Namen ersetzen.
+
+```xml
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>ShipDesign</name>
+  <description>Parametric yacht hull design, deck, transom, watertight bow closure, hydrostatics, pantokarenen and GZ curve.</description>
+  <version>0.1.0</version>
+  <date>2026-01-01</date>
+  <maintainer email="yachtdesign@peter-gottwald.de">Peter Gottwald</maintainer>
+  <license file="LICENSE">LGPL-2.1-or-later</license>
+  <url type="repository">https://github.com/&lt;your-user&gt;/shipdesign</url>
+  <url type="bugtracker">https://github.com/&lt;your-user&gt;/shipdesign/issues</url>
+  <url type="homepage">https://github.com/&lt;your-user&gt;/shipdesign</url>
+
+  <content>
+    <workbench>
+      <classname>ShipDesignWorkbench</classname>
+      <file>InitGui.py</file>
+      <icon>resources/icons/shipdesign.svg</icon>
+    </workbench>
+  </content>
+</package>

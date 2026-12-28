@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <g fill="none" stroke-linecap="round">
+    <path d="M6 42 Q22 14 36 30 Q48 44 58 22" stroke="#1565c0" stroke-width="2.5"/>
+    <g stroke="#42a5f5" stroke-width="1.5">
+      <line x1="12" y1="34" x2="8"  y2="28"/>
+      <line x1="20" y1="26" x2="18" y2="18"/>
+      <line x1="28" y1="26" x2="27" y2="18"/>
+      <line x1="36" y1="32" x2="39" y2="24"/>
+      <line x1="44" y1="34" x2="48" y2="26"/>
+      <line x1="52" y1="26" x2="58" y2="20"/>
+    </g>
+  </g>
+</svg>
