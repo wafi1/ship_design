@@ -1439,8 +1439,12 @@ class HullPanel:
                 QtWidgets.QApplication.instance().focusChanged.disconnect(self._on_focus)
             except Exception:
                 pass
-        doc = self.hull.Document
+        try:
+            doc = self.hull.Document
+        except (ReferenceError, AttributeError):
+            return True
         hide_helpers(doc)
+        
         try:                                        # let an existing deck / transom follow the edited hull
             from additional_structure import refresh_all
             refresh_all(doc)

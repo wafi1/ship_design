@@ -6,6 +6,7 @@
 # verwenden. FreeCAD fuehrt InitGui.py ggf. per exec() mit getrennten
 # globals/locals-Dicts aus -> Modul-Globals sind fuer Methoden unsichtbar.
 
+import os, sys as _dbg_sys; _dbg_sys.stderr.write("[ShipDesign] InitGui.py EXECUTED\n"); _dbg_sys.stderr.flush()
 import os
 import FreeCAD
 import FreeCADGui
