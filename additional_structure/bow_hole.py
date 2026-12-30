@@ -156,7 +156,7 @@ def _build_bow_plate(hull):
     if len(pts) < 2:
         return None
     deg = int(hull.Degree)
-    poles = bool(hull.Kontrollpunkte)
+    poles = bool(hull.ControlPoints)
 
     def _as_edge(shape):
         if shape is None:
