@@ -7,35 +7,32 @@ Longitudinal Fairness Analysis
 FreeCAD 1.1.3
 
 Source object: hull ('hull' / 'Rumpf')
-Geometry: existing hull surface (no solid required)
-
-Generates longitudinal isoparameter curves directly on the surface.
-For hulls lofted in chunks (hull.py: CHUNK=6) ALL hull faces are
-evaluated — not only the largest one. Tiny faces (< 1 % of the
-largest) are skipped (trim artifacts, holes).
+Evaluates continuous longitudinal lines from aft to bow directly from the
+hull's spline definition (ignoring CHUNK=6 loft patch boundaries).
 
 Colour coding by signed normal curvature:
 Concave:  Yellow -> Red
 Flat:     Green
 Convex:   Blue -> Violet
-
-No sections, no frames.
 """
 
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 from FreeCAD import Vector
-import math
+
+try:
+    from PySide import QtWidgets
+except ImportError:
+    from PySide6 import QtWidgets
 
 
 # ==================================================
 # PARAMETERS
 # ==================================================
 
-N_DIVISIONS = 100       # 12 intervals = 13 longitudinals
-N_SAMPLES = 300         # sample points per longitudinal
-
+N_DIVISIONS = 14        # 14 intervals = 15 continuous longitudinals
+N_SAMPLES = 400         # sample points per longitudinal
 N_COLOR_CLASSES = 16    # colour classes
 
 AUTO_SCALE = True       # determine curvature scale automatically
@@ -45,11 +42,7 @@ FLAT_LIMIT = 0.08       # green zone
 LINE_WIDTH = 3.0
 
 GROUP_NAME = "FairLong_Group"
-OBJECT_PREFIX = "FairLongSeg_"
-
-# Faces smaller than MIN_AREA_FRAC * (largest face) are skipped
-# (trim artifacts, holes, tiny leftover patches). 1 % is a good default.
-MIN_AREA_FRAC = 0.01
+OBJECT_PREFIX = "Longitudinal_"
 
 
 # ==================================================
@@ -57,312 +50,255 @@ MIN_AREA_FRAC = 0.01
 # ==================================================
 
 def remove_old(doc):
-
     for obj in list(doc.Objects):
-        if obj.Name.startswith(OBJECT_PREFIX):
+        if obj.Name.startswith(OBJECT_PREFIX) or obj.Name.startswith("FairLongSeg_"):
             doc.removeObject(obj.Name)
 
     old_group = doc.getObject(GROUP_NAME)
-
     if old_group:
         doc.removeObject(old_group.Name)
 
 
-def curve_points(curve, first, last):
-
-    try:
-        edge = curve.toShape(first, last)
-        return edge.discretize(Number=N_SAMPLES)
-    except Exception:
-        return []
+def _mean_x(pts):
+    return sum(p.x for p in pts) / len(pts)
 
 
-def curve_x_range(curve, first, last):
-
-    pts = curve_points(curve, first, last)
-
-    if len(pts) < 2:
-        return 0.0
-
-    return max(p.x for p in pts) - min(p.x for p in pts)
-
-
-# ==================================================
-# DETECT PARAMETER DIRECTION
-# ==================================================
-
-def determine_direction(face, log=None):
-
-    surface = face.Surface
-
-    u0, u1, v0, v1 = face.ParameterRange
-
-    score_u = []
-    score_v = []
-
-    # Curves with constant U, varying V
-    for i in range(1, 6):
-
-        u = u0 + (u1 - u0) * i / 6.0
-
-        try:
-            c = surface.uIso(u)
-            score_u.append(curve_x_range(c, v0, v1))
-        except Exception:
-            pass
-
-    # Curves with constant V, varying U
-    for i in range(1, 6):
-
-        v = v0 + (v1 - v0) * i / 6.0
-
-        try:
-            c = surface.vIso(v)
-            score_v.append(curve_x_range(c, u0, u1))
-        except Exception:
-            pass
-
-    su = sum(score_u) / len(score_u) if score_u else 0
-    sv = sum(score_v) / len(score_v) if score_v else 0
-
-    if log is not None:
-        log("    X-extent const. U: {:.2f}  const. V: {:.2f}"
-            .format(su, sv))
-
-    if max(su, sv) < 1e-6:
-        raise Exception(
-            "No longitudinal parameter direction found."
-        )
-
-    if su >= sv:
-        return "U", u0, u1, v0, v1
-
-    return "V", v0, v1, u0, u1
-
-
-# ==================================================
-# CURVATURE
-# ==================================================
-
-def curvature_values(pts, face, mode, fixed, start, end):
-
-    result = []
-
-    n = len(pts)
-
+def _cubic_M(u, v, e0, slope0, e1, slope1):
+    n = len(u)
+    h = [u[i + 1] - u[i] for i in range(n - 1)]
+    sub, diag, sup, rhs = [0.0] * n, [0.0] * n, [0.0] * n, [0.0] * n
+    if slope0:
+        diag[0], sup[0], rhs[0] = 2.0 * h[0], h[0], 6.0 * ((v[1] - v[0]) / h[0] - e0)
+    else:
+        diag[0], sup[0], rhs[0] = 1.0, 0.0, e0
     for i in range(1, n - 1):
+        sub[i], diag[i], sup[i] = h[i - 1], 2.0 * (h[i - 1] + h[i]), h[i]
+        rhs[i] = 6.0 * ((v[i + 1] - v[i]) / h[i] - (v[i] - v[i - 1]) / h[i - 1])
+    if slope1:
+        sub[n - 1], diag[n - 1] = h[n - 2], 2.0 * h[n - 2]
+        rhs[n - 1] = 6.0 * (e1 - (v[n - 1] - v[n - 2]) / h[n - 2])
+    else:
+        sub[n - 1], diag[n - 1], rhs[n - 1] = 0.0, 1.0, e1
+    for i in range(1, n):
+        w = sub[i] / diag[i - 1]
+        diag[i] -= w * sup[i - 1]
+        rhs[i] -= w * rhs[i - 1]
+    M = [0.0] * n
+    M[-1] = rhs[-1] / diag[-1]
+    for i in range(n - 2, -1, -1):
+        M[i] = (rhs[i] - sup[i] * M[i + 1]) / diag[i]
+    return M
 
-        p0 = pts[i - 1]
-        p1 = pts[i]
-        p2 = pts[i + 1]
 
+def _cubic_eval(u, v, M, t):
+    n = len(u)
+    i = n - 2
+    for j in range(n - 1):
+        if t <= u[j + 1]:
+            i = j
+            break
+    h = u[i + 1] - u[i]
+    a = (u[i + 1] - t) / h
+    b = (t - u[i]) / h
+    return a * v[i] + b * v[i + 1] + ((a ** 3 - a) * M[i] + (b ** 3 - b) * M[i + 1]) * h * h / 6.0
+
+
+def _pchip_slopes(u, v):
+    n = len(u)
+    h = [u[i + 1] - u[i] for i in range(n - 1)]
+    s = [(v[i + 1] - v[i]) / h[i] for i in range(n - 1)]
+    if n == 2:
+        return [s[0], s[0]]
+    d = [0.0] * n
+    for i in range(1, n - 1):
+        if s[i - 1] * s[i] > 0.0:
+            w1, w2 = 2.0 * h[i] + h[i - 1], h[i] + 2.0 * h[i - 1]
+            d[i] = (w1 + w2) / (w1 / s[i - 1] + w2 / s[i])
+    for i, j, k in ((0, 0, 1), (n - 1, n - 2, n - 3)):
+        hh0, hh1 = h[j], h[k]
+        d[i] = ((2.0 * hh0 + hh1) * s[j] - hh0 * s[k]) / (hh0 + hh1)
+        if d[i] * s[j] <= 0.0:
+            d[i] = 0.0
+        elif s[j] * s[k] <= 0.0 and abs(d[i]) > 3.0 * abs(s[j]):
+            d[i] = 3.0 * s[j]
+    return d
+
+
+def _hermite_eval(u, v, d, t):
+    n = len(u)
+    i = n - 2
+    for j in range(n - 1):
+        if t <= u[j + 1]:
+            i = j
+            break
+    h = u[i + 1] - u[i]
+    s = (t - u[i]) / h
+    return ((1 + 2 * s) * (1 - s) ** 2 * v[i] +
+            s * (1 - s) ** 2 * h * d[i] +
+            s * s * (3 - 2 * s) * v[i + 1] +
+            s * s * (s - 1) * h * d[i + 1])
+
+
+def _section_curve(pts, degree, poles):
+    n = len(pts)
+    d = max(1, min(degree, n - 1))
+    if d == 1:
+        return Part.makePolygon(pts).Edges[0].Curve
+    bs = Part.BSplineCurve()
+    if poles:
+        mults = [d + 1] + [1] * (n - d - 1) + [d + 1]
+        knots = [float(k) for k in range(n - d + 1)]
+        bs.buildFromPolesMultsKnots(pts, mults, knots, False, d)
+    elif d == 2:
+        bs.approximate(Points=pts, DegMin=2, DegMax=2, Tolerance=0.01, Continuity="C1")
+    else:
+        bs.interpolate(pts)
+    return bs
+
+
+def generate_continuous_longitudinals(hull, n_divisions, n_samples):
+    """Generates continuous longitudinal point lists from aft to bow."""
+    n_long = n_divisions + 1
+    pts_all = list(hull.SupportPoints)
+    mom_all = list(getattr(hull, "Moments", []))
+    if len(mom_all) < len(pts_all):
+        mom_all += [Vector()] * (len(pts_all) - len(mom_all))
+
+    curves = []
+    idx = 0
+    for t, cnt in zip(hull.Types, hull.Counts):
+        curves.append((t, pts_all[idx:idx + cnt], mom_all[idx:idx + cnt]))
+        idx += cnt
+
+    u = [_mean_x(p) for _, p, _ in curves]
+    n_pt = len(curves[0][1])
+    code = int(hull.EndCode)
+    s0, s1 = bool(code & 1), bool(code & 2)
+    e_first, e_last = curves[0][2], curves[-1][2]
+
+    cols = []
+    for k in range(n_pt):
+        xs = [c[1][k].x for c in curves]
+        ys = [c[1][k].y for c in curves]
+        zs = [c[1][k].z for c in curves]
+        cols.append((
+            xs, ys, zs,
+            _pchip_slopes(u, xs),
+            _cubic_M(u, ys, e_first[k].y, s0, e_last[k].y, s1),
+            _cubic_M(u, zs, e_first[k].z, s0, e_last[k].z, s1),
+        ))
+
+    bb = hull.Shape.BoundBox
+    xmin_trim, xmax_trim = bb.XMin - 1.0, bb.XMax + 1.0
+
+    deg = int(hull.Degree)
+    poles = bool(getattr(hull, "ControlPoints", True))
+
+    ts = [u[0] + (u[-1] - u[0]) * i / max(1, n_samples - 1) for i in range(n_samples)]
+    long_lines = [[] for _ in range(n_long)]
+
+    for t in ts:
+        sec_pts = [
+            Vector(_hermite_eval(u, xs, Mx, t),
+                   _cubic_eval(u, ys, My, t),
+                   _cubic_eval(u, zs, Mz, t))
+            for xs, ys, zs, Mx, My, Mz in cols
+        ]
+        crv = _section_curve(sec_pts, deg, poles)
+        p0, p1 = crv.FirstParameter, crv.LastParameter
+        for j in range(n_long):
+            v = p0 + (p1 - p0) * j / max(1, n_long - 1)
+            pt = crv.value(v)
+            if xmin_trim <= pt.x <= xmax_trim:
+                long_lines[j].append(pt)
+
+    return [pts for pts in long_lines if len(pts) >= 5]
+
+
+# ==================================================
+# CURVATURE & COLOURS
+# ==================================================
+
+def compute_curvatures(pts):
+    """Signed normal curvature along a continuous longitudinal."""
+    n = len(pts)
+    raw_k = [0.0] * n
+    for i in range(1, n - 1):
+        p0, p1, p2 = pts[i - 1], pts[i], pts[i + 1]
         d1 = p1.sub(p0)
         d2 = p2.sub(p1)
-
-        l1 = d1.Length
-        l2 = d2.Length
-
+        l1, l2 = d1.Length, d2.Length
         if min(l1, l2) < 1e-8:
-            result.append(0.0)
             continue
+        t1, t2 = d1.normalize(), d2.normalize()
+        ds = 0.5 * (l1 + l2)
+        kv = (t2.sub(t1)).multiply(1.0 / ds)
 
-        t1 = d1.normalize()
-        t2 = d2.normalize()
+        outward = Vector(0.0, 1.0, -0.3).normalize()
+        raw_k[i] = kv.dot(outward)
 
-        ds = (l1 + l2) * 0.5
+    raw_k[0] = raw_k[1]
+    raw_k[-1] = raw_k[-2]
 
-        # curvature vector
-        kv = t2.sub(t1)
-        kv = kv.multiply(1.0 / ds)
+    smooth_k = list(raw_k)
+    for i in range(1, n - 1):
+        smooth_k[i] = 0.25 * raw_k[i - 1] + 0.5 * raw_k[i] + 0.25 * raw_k[i + 1]
+    return smooth_k
 
-        # corresponding surface parameter
-        param = start + (end - start) * i / (n - 1)
-
-        try:
-
-            if mode == "U":
-                normal = face.normalAt(fixed, param)
-            else:
-                normal = face.normalAt(param, fixed)
-
-            k = kv.dot(normal)
-
-        except Exception:
-            k = 0.0
-
-        result.append(k)
-
-    return result
-
-
-# ==================================================
-# COLOUR CLASSES
-# ==================================================
 
 def lerp(a, b, t):
-
-    return tuple(
-        a[i] + (b[i] - a[i]) * t
-        for i in range(3)
-    )
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
 
 
 def color_for(k, scale):
-
     if scale <= 1e-15:
         return (0.0, 0.7, 0.1)
 
     m = min(1.0, abs(k) / scale)
-
     if m < FLAT_LIMIT:
         return (0.0, 0.7, 0.1)
 
     m = (m - FLAT_LIMIT) / (1.0 - FLAT_LIMIT)
 
     if k < 0:
-        return lerp(
-            (1.0, 1.0, 0.0),
-            (1.0, 0.0, 0.0),
-            m
-        )
+        return lerp((1.0, 1.0, 0.0), (1.0, 0.0, 0.0), m)
 
     if m < 0.5:
-        return lerp(
-            (0.0, 0.7, 0.1),
-            (0.0, 0.0, 1.0),
-            m * 2.0
-        )
+        return lerp((0.0, 0.7, 0.1), (0.0, 0.0, 1.0), m * 2.0)
 
-    return lerp(
-        (0.0, 0.0, 1.0),
-        (0.7, 0.0, 0.8),
-        (m - 0.5) * 2.0
-    )
+    return lerp((0.0, 0.0, 1.0), (0.7, 0.0, 0.8), (m - 0.5) * 2.0)
 
 
-def color_class(k, scale):
+def create_colored_longitudinal(doc, group, pts, curvatures, scale, idx):
+    """Creates ONE continuous object per longitudinal with per-edge colours."""
+    edges = []
+    colors = []
+    for i in range(len(pts) - 1):
+        if (pts[i + 1] - pts[i]).Length < 1e-6:
+            continue
+        edges.append(Part.makeLine(pts[i], pts[i + 1]))
+        k_mid = 0.5 * (curvatures[i] + curvatures[i + 1])
+        colors.append(color_for(k_mid, scale))
 
-    if scale <= 1e-15:
-        return 0
+    if not edges:
+        return
 
-    m = abs(k) / scale
-
-    if m < FLAT_LIMIT:
-        return 0
-
-    level = int(
-        (m - FLAT_LIMIT)
-        / (1.0 - FLAT_LIMIT)
-        * (N_COLOR_CLASSES - 1)
-    )
-
-    level = max(
-        0,
-        min(N_COLOR_CLASSES - 1, level)
-    )
-
-    return -(level + 1) if k < 0 else level + 1
-
-
-# ==================================================
-# CREATE COLOUR SEGMENTS
-# ==================================================
-
-def create_segment(doc, group, pts, cls, scale, counter):
-
-    if len(pts) < 2:
-        return counter
-
-    obj = doc.addObject(
-        "Part::Feature",
-        OBJECT_PREFIX + "{:05d}".format(counter)
-    )
-
-    obj.Label = "Longitudinal"
-
-    obj.Shape = Part.makePolygon(pts)
-
-    col = color_for(
-        cls * scale / N_COLOR_CLASSES,
-        scale
-    ) if cls != 0 else (0.0, 0.7, 0.1)
-
-    obj.ViewObject.LineColor = col
-    obj.ViewObject.ShapeColor = col
-    obj.ViewObject.LineWidth = LINE_WIDTH
-
+    obj = doc.addObject("Part::Feature", f"{OBJECT_PREFIX}{idx:03d}")
+    obj.Label = f"Longitudinal_{idx:03d}"
+    obj.Shape = Part.Compound(edges)
+    if obj.ViewObject:
+        obj.ViewObject.LineWidth = LINE_WIDTH
+        obj.ViewObject.LineColorArray = colors
+        obj.ViewObject.DisplayMode = "Wireframe"
     group.addObject(obj)
 
-    return counter + 1
-
-
-def process_longitudinal(
-    doc, group, pts, curvatures, scale, counter
-):
-
-    if len(pts) < 3:
-        return counter
-
-    if len(curvatures) != len(pts) - 2:
-        return counter
-
-    classes = [
-        color_class(k, scale)
-        for k in curvatures
-    ]
-
-    current_class = classes[0]
-
-    current_points = [pts[0], pts[1]]
-
-    for i in range(1, len(classes)):
-
-        point = pts[i + 1]
-
-        if classes[i] == current_class:
-
-            current_points.append(point)
-
-        else:
-
-            current_points.append(point)
-
-            counter = create_segment(
-                doc, group,
-                current_points,
-                current_class,
-                scale,
-                counter
-            )
-
-            current_class = classes[i]
-
-            current_points = [
-                pts[i + 1],
-                pts[i + 1]
-            ]
-
-    current_points.append(pts[-1])
-
-    counter = create_segment(
-        doc, group,
-        current_points,
-        current_class,
-        scale,
-        counter
-    )
-
-    return counter
-
 
 # ==================================================
-# MAIN PROGRAM  (delegates to run_analysis)
+# MAIN PROGRAM & PANEL
 # ==================================================
 
 def main():
-
     doc = App.ActiveDocument
-
     if doc is None:
         App.Console.PrintError("No document!\n")
         return
@@ -380,13 +316,6 @@ def main():
     )
 
 
-# ================= PANEL =================
-try:
-    from PySide import QtWidgets
-except ImportError:
-    from PySide6 import QtWidgets
-
-
 class CurvaturePanel:
     def __init__(self, doc=None):
         self.doc = doc
@@ -394,44 +323,49 @@ class CurvaturePanel:
         layout = QtWidgets.QVBoxLayout(self.form)
 
         info = QtWidgets.QLabel(
-            "Longitudinal fairness analysis on the hull surface.\n"
-            "Yellow→Red = concave, Green = flat, Blue→Violet = convex.\n"
-            "All hull faces are evaluated; tiny faces "
-            "(< 1 % of the largest) are skipped."
+            "Continuous longitudinal fairness analysis from aft to bow.\n"
+            "Yellow -> Red = concave, Green = flat, Blue -> Violet = convex."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
 
         f = QtWidgets.QFormLayout()
-        self.ndiv = QtWidgets.QSpinBox(); self.ndiv.setRange(1, 500)
+        self.ndiv = QtWidgets.QSpinBox()
+        self.ndiv.setRange(1, 500)
         self.ndiv.setValue(N_DIVISIONS)
-        f.addRow("Number of longitudinals − 1:", self.ndiv)
+        f.addRow("Number of longitudinals - 1:", self.ndiv)
 
-        self.nsamp = QtWidgets.QSpinBox(); self.nsamp.setRange(20, 5000)
+        self.nsamp = QtWidgets.QSpinBox()
+        self.nsamp.setRange(20, 5000)
         self.nsamp.setValue(N_SAMPLES)
         f.addRow("Sample points per longitudinal:", self.nsamp)
 
-        self.ncol = QtWidgets.QSpinBox(); self.ncol.setRange(2, 128)
+        self.ncol = QtWidgets.QSpinBox()
+        self.ncol.setRange(2, 128)
         self.ncol.setValue(N_COLOR_CLASSES)
         f.addRow("Colour classes:", self.ncol)
 
-        self.autoscale = QtWidgets.QCheckBox(
-            "Auto scale (95 % quantile)")
+        self.autoscale = QtWidgets.QCheckBox("Auto scale (95 % quantile)")
         self.autoscale.setChecked(AUTO_SCALE)
         f.addRow(self.autoscale)
 
         self.kmax = QtWidgets.QDoubleSpinBox()
-        self.kmax.setDecimals(6); self.kmax.setRange(0.0, 1.0)
-        self.kmax.setSingleStep(0.0001); self.kmax.setValue(KMAX)
+        self.kmax.setDecimals(6)
+        self.kmax.setRange(0.0, 1.0)
+        self.kmax.setSingleStep(0.0001)
+        self.kmax.setValue(KMAX)
         f.addRow("Kmax (1/mm):", self.kmax)
 
         self.flat = QtWidgets.QDoubleSpinBox()
-        self.flat.setDecimals(3); self.flat.setRange(0.0, 0.99)
-        self.flat.setSingleStep(0.01); self.flat.setValue(FLAT_LIMIT)
+        self.flat.setDecimals(3)
+        self.flat.setRange(0.0, 0.99)
+        self.flat.setSingleStep(0.01)
+        self.flat.setValue(FLAT_LIMIT)
         f.addRow("Flat limit:", self.flat)
 
         self.lw = QtWidgets.QDoubleSpinBox()
-        self.lw.setRange(0.1, 20.0); self.lw.setSingleStep(0.5)
+        self.lw.setRange(0.1, 20.0)
+        self.lw.setSingleStep(0.5)
         self.lw.setValue(LINE_WIDTH)
         f.addRow("Line width:", self.lw)
 
@@ -462,13 +396,12 @@ class CurvaturePanel:
         except Exception as e:
             self.log.append("Error: {}".format(e))
 
-    def accept(self): return True
-    def reject(self): return True
+    def accept(self):
+        return True
 
+    def reject(self):
+        return True
 
-# ==================================================
-# CORE
-# ==================================================
 
 def run_analysis(doc, n_divisions, n_samples, n_color_classes,
                  auto_scale, kmax, flat_limit, line_width, log=print):
@@ -479,73 +412,31 @@ def run_analysis(doc, n_divisions, n_samples, n_color_classes,
     if doc is None:
         doc = App.ActiveDocument
     if doc is None:
-        log("No document!"); return
+        log("No document!")
+        return
 
     hull = doc.getObject("hull") or doc.getObject("Rumpf")
     if hull is None or hull.Shape.isNull():
-        log("Hull not found ('hull' / 'Rumpf')."); return
+        log("Hull not found ('hull' / 'Rumpf').")
+        return
 
-    faces = hull.Shape.Faces
-    if not faces:
-        log("Hull contains no faces!"); return
-
-    # ---- Evaluate ALL relevant faces ---------------------------------
-    # Hulls lofted in chunks (hull.py: CHUNK=6) consist of several
-    # faces. Taking only the largest one (old logic) showed only a
-    # portion of the hull.
-    faces_sorted = sorted(faces, key=lambda f: -f.Area)
-    largest = faces_sorted[0].Area
-    faces_to_process = [
-        f for f in faces_sorted if f.Area >= largest * MIN_AREA_FRAC
-    ]
-
-    log("Hull has {} face(s); processing {} (>= {:.0f} % of the largest)."
-        .format(len(faces), len(faces_to_process), MIN_AREA_FRAC * 100))
+    if not hasattr(hull, "SupportPoints"):
+        log("Hull has no SupportPoints property.")
+        return
 
     remove_old(doc)
     group = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
 
-    lines = []
-    faces_ok = 0
-    for fi, face in enumerate(faces_to_process):
-        try:
-            mode, a0, a1, b0, b1 = determine_direction(face, log=log)
-        except Exception as e:
-            log("  Face {}/{} (A={:.2f} m²): {}"
-                .format(fi + 1, len(faces_to_process),
-                        face.Area / 1e6, e))
-            continue
-        faces_ok += 1
-        log("  Face {}/{}: A={:.2f} m², mode={}"
-            .format(fi + 1, len(faces_to_process),
-                    face.Area / 1e6, mode))
-
-        for i in range(N_DIVISIONS + 1):
-            fixed = a0 + (a1 - a0) * i / N_DIVISIONS
-            try:
-                if mode == "U":
-                    curve = face.Surface.uIso(fixed)
-                else:
-                    curve = face.Surface.vIso(fixed)
-                pts = curve_points(curve, b0, b1)
-            except Exception:
-                continue
-            if len(pts) < 3:
-                continue
-            curv = curvature_values(pts, face, mode, fixed, b0, b1)
-            if curv:
-                lines.append((pts, curv))
-
-    log("  {} face(s) evaluated successfully, {} longitudinal(s)."
-        .format(faces_ok, len(lines)))
-
+    lines = generate_continuous_longitudinals(hull, N_DIVISIONS, N_SAMPLES)
     if not lines:
         log("No longitudinals generated.")
-        doc.removeObject(group.Name); return
+        doc.removeObject(group.Name)
+        return
 
-    # ---- Curvature scale --------------------------------------------
+    curvs = [compute_curvatures(pts) for pts in lines]
+
     all_values = sorted(
-        abs(k) for _p, vs in lines for k in vs if abs(k) > 1e-12
+        abs(k) for ks in curvs for k in ks if abs(k) > 1e-12
     )
     if AUTO_SCALE and all_values:
         scale = all_values[
@@ -555,14 +446,11 @@ def run_analysis(doc, n_divisions, n_samples, n_color_classes,
         scale = KMAX
     if scale < 1e-12:
         scale = KMAX
+
     log("Curvature scale: {:.8f} 1/mm".format(scale))
 
-    # ---- Create segments --------------------------------------------
-    counter = 0
-    for pts, curv in lines:
-        counter = process_longitudinal(
-            doc, group, pts, curv, scale, counter
-        )
+    for idx, (pts, ks) in enumerate(zip(lines, curvs), start=1):
+        create_colored_longitudinal(doc, group, pts, ks, scale, idx)
 
     doc.recompute()
     if hull.ViewObject:
@@ -572,5 +460,4 @@ def run_analysis(doc, n_divisions, n_samples, n_color_classes,
     except Exception:
         pass
 
-    log("Done: {} longitudinal(s), {} segment(s)."
-        .format(len(lines), counter))
+    log("Done: {} continuous longitudinal(s) created.".format(len(lines)))

@@ -40,7 +40,7 @@ except ImportError:
         from PySide6 import QtWidgets, QtCore
 
 DEGREE = 2
-ENDCODE = 1              # 0 K/K, 1 slope front/curvature rear, 2 K/S, 3 S/S
+              # 0 K/K, 1 slope front/curvature rear, 2 K/S, 3 S/S
 REBUILD = False
 UNIT = 1000.0            # mm per panel unit (metres)
 SUBDIV = 4               # intermediate sections per section spacing
@@ -72,6 +72,8 @@ STYLE = {
     "ActiveCurve":       ((1.00, 0.10, 0.10), 5, 1, 0),
     "ActivePoint":       ((1.00, 0.80, 0.00), 1, 15, 0),
     "LongitudinalLine":  ((0.00, 0.60, 0.20), 3, 1, 0),
+    "CurvatureComb":     ((0.00, 0.85, 0.00), 1, 1, 0),
+    "Inflections":       ((0.90, 0.00, 0.90), 1, 12, 0),
 }
 
 # Legacy object names of earlier versions (checked as fallback in ensure()).
@@ -86,6 +88,69 @@ VIEW_KEYS = ("Tab", "V", "F4")          # selectable key to cycle the views (Shi
 PARAM = "User parameter:BaseApp/Preferences/Mod/shipdesign"
 
 HIGHLIGHT = "background-color: #ffd54f; color: #000000; font-weight: bold;"
+
+# --- 1. Bei den Konstanten am Anfang von hull.py ergänzen ---
+AFT_SIGN = -1            # -1: stern at -x / 0, bow at +x (Single Source of Truth)
+_LOFT_CACHE = {}         # {obj_name: (fingerprint, (shape, note, shapes))}
+
+
+# --- 2. loft_shape() durch diese gecachte Version ersetzen ---
+def _hull_fingerprint(hull):
+    """Erzeugt einen eindeutigen Fingerabdruck der Rumpf-Geometrieparameter."""
+    return (
+        int(hull.Degree),
+        bool(getattr(hull, "ControlPoints", True)),
+        int(hull.EndCode),
+        tuple(hull.Types),
+        tuple(hull.Counts),
+        tuple((round(p.x, 4), round(p.y, 4), round(p.z, 4)) for p in hull.SupportPoints),
+        tuple((round(m.x, 6), round(m.y, 6), round(m.z, 6)) for m in getattr(hull, "Moments", [])),
+    )
+
+
+def loft_shape(hull):
+    """Full (untrimmed) hull loft (cached). Returns (shape, note, curve_shapes)."""
+    key = hull.Name
+    fp = _hull_fingerprint(hull)
+    if key in _LOFT_CACHE and _LOFT_CACHE[key][0] == fp:
+        shp, note, crvs = _LOFT_CACHE[key][1]
+        # .copy() ist wichtig, damit In-Place-Operationen den Cache nicht verändern
+        return shp.copy(), note, [c.copy() for c in crvs]
+
+    curves = get_curves(hull)
+    deg = int(hull.Degree)
+    poles = bool(hull.ControlPoints)
+    shapes = [curve_shape(p, deg, poles) for _, p, _m in curves]
+    shape, note = build_hull_shape(curves, deg, poles, shapes, int(hull.EndCode))
+    
+    _LOFT_CACHE[key] = (fp, (shape.copy(), note, [c.copy() for c in shapes]))
+    return shape, note, shapes
+
+
+# --- 3. _step_heal() kollisionssicher mit NamedTemporaryFile ---
+def _step_heal(shape):
+    import os
+    import tempfile
+    if shape is None or shape.isNull():
+        return None
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as tf:
+            tmp_path = tf.name
+        shape.exportStep(tmp_path)
+        healed = Part.Shape()
+        healed.read(tmp_path)
+        if healed is not None and not healed.isNull() and healed.Faces:
+            return healed
+    except Exception as e:
+        App.Console.PrintWarning("STEP heal failed: %s\n" % e)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return None
 
 
 # ================= AutoYacht import =================
@@ -504,6 +569,61 @@ def longitudinal_points(curves, code, k, sub=16):
             for t in ts]
 
 
+# ================= Curvature comb =================
+def curvature_2d(pts, plane):
+    """Signed curvature (1/mm) and tangent angle (deg) at every point of a dense polyline,
+    measured in the projection plane=(i, j), indices into (x, y, z)."""
+    i, j = plane
+    q = [((p.x, p.y, p.z)[i], (p.x, p.y, p.z)[j]) for p in pts]
+    n = len(q)
+    kap, ang = [0.0] * n, [0.0] * n
+    for m in range(1, n - 1):
+        (ax, ay), (bx, by), (cx, cy) = q[m - 1], q[m], q[m + 1]
+        d = math.hypot(bx - ax, by - ay) * math.hypot(cx - bx, cy - by) * math.hypot(cx - ax, cy - ay)
+        if d > 1e-9:
+            kap[m] = 2.0 * ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) / d
+    if n > 2:
+        kap[0], kap[-1] = kap[1], kap[-2]
+    for m in range(n):
+        (ax, ay), (bx, by) = q[max(0, m - 1)], q[min(n - 1, m + 1)]
+        ang[m] = math.degrees(math.atan2(by - ay, bx - ax))
+    return kap, ang
+
+
+def inflection_indices(kap, rel=0.02):
+    """Indices where the curvature changes sign. Values below rel * max are treated as
+    straight, so that numerical noise on flat parts is not reported."""
+    limit = rel * max((abs(k) for k in kap), default=0.0)
+    out, last, last_i = [], 0, 0
+    for i, k in enumerate(kap):
+        if abs(k) <= limit or k == 0.0:
+            continue
+        sign = 1 if k > 0 else -1
+        if last and sign != last:
+            out.append((last_i + i) // 2)
+        last, last_i = sign, i
+    return out
+
+
+def comb_geometry(pts, plane, size):
+    """Returns (teeth [(foot, tip)], inflection points, kappa, tangent angles).
+    size = length of a typical longest tooth as a fraction of the curve length."""
+    kap, ang = curvature_2d(pts, plane)
+    i, j = plane
+    length = sum((pts[m + 1] - pts[m]).Length for m in range(len(pts) - 1))
+    ref = sorted(abs(k) for k in kap)[int(0.95 * (len(kap) - 1))]     # ignore single spikes
+    teeth = []
+    if ref > 1e-12:
+        scale = size * length / ref
+        for p, k, a in zip(pts, kap, ang):
+            h = max(-2.0 * size * length, min(2.0 * size * length, k * scale))
+            off = [0.0, 0.0, 0.0]
+            off[i] = math.sin(math.radians(a)) * h       # away from the centre of curvature
+            off[j] = -math.cos(math.radians(a)) * h
+            teeth.append((p, p + Vector(*off)))
+    return teeth, [pts[m] for m in inflection_indices(kap)], kap, ang
+
+
 def set_marker(doc, vec):
     """Shows the active control point as a large marker in the 3D view."""
     mk = ensure(doc, "ActivePoint")
@@ -513,22 +633,12 @@ def set_marker(doc, vec):
 
 
 def hide_helpers(doc):
-    for name in ("ActiveCurve", "ActivePoint", "LongitudinalLine"):
+    for name in ("ActiveCurve", "ActivePoint", "LongitudinalLine", "CurvatureComb", "Inflections"):
         o = doc.getObject(name)
         if o is None and name in LEGACY_OBJ:
             o = doc.getObject(LEGACY_OBJ[name])
         if o is not None and o.ViewObject:
             o.ViewObject.Visibility = False
-
-
-def loft_shape(hull):
-    """Full (untrimmed) hull loft. Returns (shape, note, curve_shapes)."""
-    curves = get_curves(hull)
-    deg = int(hull.Degree)
-    poles = bool(hull.ControlPoints)
-    shapes = [curve_shape(p, deg, poles) for _, p, _m in curves]
-    shape, note = build_hull_shape(curves, deg, poles, shapes, int(hull.EndCode))
-    return shape, note, shapes
 
 
 def trim_aft(hull, shape):
@@ -538,32 +648,6 @@ def trim_aft(hull, shape):
     except ImportError:
         return shape, ""
     return transom.trim_shape(hull.Document, hull, shape)
-
-
-def _step_heal(shape):
-    """STEP roundtrip heals B-spline faces with BOPAlgo_InvalidCurveOnSurface.
-
-    The export normalizes the curve parameterization, the re-import
-    rebuilds the curve-on-surface relationship. OCC recomputes the parameters
-    with fresh starting values -- the 1-2 mm tolerances at loft and
-    trim edges disappear, all subsequent booleans run stably.
-
-    Returns: healed shape or None on error.
-    """
-    import os
-    import tempfile
-    if shape is None or shape.isNull():
-        return None
-    try:
-        p = os.path.join(tempfile.gettempdir(), "_hull_heal.step")
-        shape.exportStep(p)
-        healed = Part.Shape()
-        healed.read(p)
-        if healed is not None and not healed.isNull() and healed.Faces:
-            return healed
-    except Exception as e:
-        App.Console.PrintWarning("STEP heal failed: %s\n" % e)
-    return None
 
 
 def rebuild(hull, active=None, point=None):
@@ -675,7 +759,7 @@ def find_hull(doc):
 
 def create_hull(doc, curves, degree, code=ENDCODE):
     for name in (HULL_NAME, "Rumpf", "SupportCurves", "ActiveCurve",
-                 "ActivePoint", "LongitudinalLine",
+                 "ActivePoint", "LongitudinalLine", "CurvatureComb", "Inflections",
                  "Stuetzkurven", "Aktiv", "Laengslinie"):
         if doc.getObject(name):
             doc.removeObject(name)
@@ -918,6 +1002,24 @@ class HullPanel:
         r2.addWidget(self.ptBox)
         lay.addLayout(r2)
 
+        rc = QtWidgets.QHBoxLayout()
+        self.combBox = QtWidgets.QCheckBox("Curvature comb")
+        self.combBox.setChecked(App.ParamGet(PARAM).GetBool("Comb", True))
+        self.combBox.toggled.connect(self.on_comb)
+        rc.addWidget(self.combBox)
+        rc.addWidget(QtWidgets.QLabel("Size:"))
+        self.combSize = QtWidgets.QDoubleSpinBox()
+        self.combSize.setRange(1.0, 100.0)
+        self.combSize.setSuffix(" %")
+        self.combSize.setSingleStep(2.0)
+        self.combSize.setValue(App.ParamGet(PARAM).GetFloat("CombSize", 10.0))
+        self.combSize.valueChanged.connect(self.on_comb)
+        rc.addWidget(self.combSize)
+        lay.addLayout(rc)
+        self.combInfo = QtWidgets.QLabel("")
+        self.combInfo.setWordWrap(True)
+        lay.addWidget(self.combInfo)
+
         self.holder = QtWidgets.QVBoxLayout()
         lay.addLayout(self.holder)
 
@@ -1102,6 +1204,59 @@ class HullPanel:
                 obj.ViewObject.Visibility = len(pts) > 1 and self.view_idx != 0
         except Exception as e:
             App.Console.PrintError(f"Longitudinal line: {e}\n")
+        self.update_comb()
+
+    # ---- curvature comb ----
+    def on_comb(self, _v=None):
+        App.ParamGet(PARAM).SetBool("Comb", self.combBox.isChecked())
+        App.ParamGet(PARAM).SetFloat("CombSize", self.combSize.value())
+        self.update_comb()
+
+    def _comb_source(self):
+        """(dense points, projection plane, description) matching the current view.
+        Body plan: active curve. Profile/plan: longitudinal line through the active point
+        (profile view with the stem curve active: the stem itself)."""
+        ci = self.active()
+        t, pts, _m = self.curves[ci]
+        if self.view_idx == 0 or (t == "L" and self.view_idx == 1):
+            if int(self.hull.Degree) < 2 or len(pts) < 3:
+                return None, None, "chine / straight lines have no curvature"
+            edge = curve_shape(pts, int(self.hull.Degree), bool(self.hull.ControlPoints))
+            plane = (0, 2) if t == "L" else (1, 2)
+            return edge.discretize(Number=160), plane, f"curve {ci + 1}"
+        line = longitudinal_points(self.curves, int(self.hull.EndCode), self.sel_pt, sub=40)
+        plane = (0, 2) if self.view_idx == 1 else (0, 1)
+        return line, plane, f"longitudinal line P{self.sel_pt + 1}"
+
+    def update_comb(self):
+        try:
+            doc = self.hull.Document
+            comb = ensure(doc, "CurvatureComb")
+            marks = ensure(doc, "Inflections")
+            teeth, infl, text = [], [], ""
+            if self.combBox.isChecked():
+                pts, plane, what = self._comb_source()
+                if pts is None or len(pts) < 5:
+                    text = what or "Too few points for a curvature comb."
+                else:
+                    teeth, infl, kap, ang = comb_geometry(pts, plane, self.combSize.value() / 100.0)
+                    p = self.curves[self.active()][1][self.sel_pt]
+                    m = min(range(len(pts)), key=lambda n: (pts[n] - p).Length)
+                    radius = (f"{1.0 / abs(kap[m]) / UNIT:.2f} m" if abs(kap[m]) > 1e-9 else "straight")
+                    slope = (ang[m] + 90.0) % 180.0 - 90.0
+                    text = (f"Comb: {what}. Inflection points: {len(infl)}. "
+                            f"Near P{self.sel_pt + 1}: slope {slope:.1f}°, radius {radius}.")
+            lines = [Part.makeLine(a, b) for a, b in teeth[::4] if (a - b).Length > 1e-3]
+            lines += [Part.makeLine(a[1], b[1]) for a, b in zip(teeth, teeth[1:])
+                      if (a[1] - b[1]).Length > 1e-3]
+            comb.Shape = Part.makeCompound(lines)
+            marks.Shape = Part.makeCompound([Part.Vertex(v) for v in infl])
+            for o in (comb, marks):
+                if o.ViewObject:
+                    o.ViewObject.Visibility = self.combBox.isChecked()
+            self.combInfo.setText(text)
+        except Exception as e:
+            App.Console.PrintError(f"Curvature comb: {e}\n")
 
     # ---- active point ----
     def _highlight(self):
@@ -1275,10 +1430,12 @@ class HullPanel:
     def on_degree(self, i):
         self.hull.Degree = i + 1
         self.status.setText(rebuild(self.hull, self.active(), self.sel_pt))
+        self.update_comb()
 
     def on_ctrl(self, on):
         self.hull.ControlPoints = bool(on)
         self.status.setText(rebuild(self.hull, self.active(), self.sel_pt))
+        self.update_comb()
 
     def on_end(self, _i=0):
         self.hull.EndCode = self.endA.currentIndex() + 2 * self.endB.currentIndex()

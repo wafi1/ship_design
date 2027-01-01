@@ -72,6 +72,8 @@ CAMBER_RINGS = 6
 SHEER_SAMPLES = 400
 
 
+
+
 # ================= Geometry =================
 def edge_points(hull, per_span=None):
     """Points of the deck edge (sheer line), bow -> stern, in mm.
@@ -89,7 +91,7 @@ def edge_points(hull, per_span=None):
             for j in range(per_span):
                 ts.append(u[s] + (u[s + 1] - u[s]) * j / per_span)
         ts.append(u[-1])
-        pts = [Vector(hull_mod.cubic_eval(u, xs, Mx, t),
+        pts = [Vector(hull_mod.hermite_eval(u, xs, Mx, t),
                       hull_mod.cubic_eval(u, ys, My, t),
                       hull_mod.cubic_eval(u, zs, Mz, t)) for t in ts]
         return pts, ""
@@ -139,46 +141,44 @@ def _transom_plane(hull, hull_shape):
 
 # ================= Sheer-line extraction =================
 def _top_edge_from_loft(hull_shape):
-    """Sheer line = the TOP boundary edge of the hull loft surface itself (no edge filtering).
-
-    The hull is a loft: u runs along each section (keel -> deck), v runs along the ship.
-    The sheer is therefore one of the four boundary iso-curves of the face:
-    the longitudinal one (long in x), not on the centre plane and the highest one.
-    Returns a one-edge Part.Wire, or None if the shape is not a single loft face."""
-    if hull_shape is None or hull_shape.isNull():
-        return None
-    faces = hull_shape.Faces
-    if len(faces) != 1:
-        return None
-    f = faces[0]
-    try:
-        u0, u1, v0, v1 = f.ParameterRange
-        s = f.Surface
-    except Exception:
+    """Sheer line = TOP boundary edges across all loft faces (works with chunked lofts)."""
+    if hull_shape is None or hull_shape.isNull() or not hull_shape.Faces:
         return None
     bb = hull_shape.BoundBox
-    cands = []
-    for kind, par in (("u", u0), ("u", u1), ("v", v0), ("v", v1)):
+    top_edges = []
+    for f in hull_shape.Faces:
         try:
-            if kind == "u":
-                e = s.uIso(par).toShape(v0, v1)       # u fixed -> runs along the ship
-            else:
-                e = s.vIso(par).toShape(u0, u1)       # v fixed -> a section curve
-            pts = e.discretize(25)
+            u0, u1, v0, v1 = f.ParameterRange
+            s = f.Surface
         except Exception:
             continue
-        if e.BoundBox.XLength < 0.5 * bb.XLength:
-            continue                                   # section curves (bow / stern end)
-        if max(abs(p.y) for p in pts) < 5.0:
-            continue                                   # keel / centre plane
-        cands.append((sum(p.z for p in pts) / len(pts), e))
-    if not cands:
+        cands = []
+        for kind, par in (("u", u0), ("u", u1), ("v", v0), ("v", v1)):
+            try:
+                e = s.uIso(par).toShape(v0, v1) if kind == "u" else s.vIso(par).toShape(u0, u1)
+                pts = e.discretize(15)
+            except Exception:
+                continue
+            # Querkanten (Spanten) ausschließen: Kante muss deutlich in x laufen
+            if e.BoundBox.XLength < 10.0:
+                continue
+            # Kiel / Mittschiffslinie ausschließen
+            if max(abs(p.y) for p in pts) < 5.0:
+                continue
+            cands.append((sum(p.z for p in pts) / len(pts), e))
+        if cands:
+            top_edges.append(max(cands, key=lambda c: c[0])[1])
+    if not top_edges:
         return None
-    e = max(cands, key=lambda c: c[0])[1]              # topmost
     try:
-        return Part.Wire([e])
+        groups = Part.sortEdges(top_edges)
+        if not groups:
+            return None
+        best = max(groups, key=lambda g: sum(e.Length for e in g))
+        return Part.Wire(best)
     except Exception:
         return None
+
 
 
 def _find_hull_sheer_wire(hull_shape, transom_plane=None):
@@ -291,21 +291,14 @@ def _spaced_points(pts, min_dist=MIN_PT_DIST):
 
 
 def build_deck_from_sheer(hull_shape, div, flat, hull=None, transom_plane=None):
-    """Build the deck as a loft through camber rings, with ring 0 = the hull
-    sheer line. Returns (shape, info) or (None, None) if the sheer line cannot
-    be determined.
-
-    FIX: Die extrahierte Wire wird nur verwendet, wenn sie >= 95 % der
-    Rumpflänge abdeckt und am Bug (x min) ankommt; sonst Fallback auf die
-    Säulen-basierte Scherlinie (_sheer_wire_from_columns)."""
-    # 1st choice: the top boundary edge of the hull loft surface itself (topology, no heuristics)
+    """Build the deck as a smooth parabolic loft from the hull sheer line to the
+    centreline. Ring 0 is the exact hull sheer line so the seam closes cleanly."""
+    # 1st choice: the top boundary edge of the hull loft surface itself
     sheer_wire = _top_edge_from_loft(hull_shape)
     if sheer_wire is None:
-        # 2nd choice: heuristic edge search (older behaviour)
         sheer_wire = _find_hull_sheer_wire(hull_shape, transom_plane)
 
     # Nur verwenden, wenn die Wire den Rumpf wirklich ueberdeckt
-    # (sonst endet das Deck vor dem Bug bzw. ist eine Muell-Kette).
     if sheer_wire is not None and hull_shape is not None and not hull_shape.isNull():
         bb = hull_shape.BoundBox
         wb = sheer_wire.BoundBox
@@ -319,7 +312,7 @@ def build_deck_from_sheer(hull_shape, div, flat, hull=None, transom_plane=None):
                 % (100.0 * wb.XLength / max(bb.XLength, 1e-9)))
             sheer_wire = None
 
-    # Fallback: Scherlinie aus den Rumpf-Längslinien (geometrisch identisch)
+    # Fallback: Scherlinie aus den Rumpf-Längslinien
     if sheer_wire is None and hull is not None:
         sheer_wire = _sheer_wire_from_columns(hull)
         if sheer_wire is not None:
@@ -330,8 +323,6 @@ def build_deck_from_sheer(hull_shape, div, flat, hull=None, transom_plane=None):
     if sheer_wire is None:
         return None, None
 
-    # Part.Wire has no FirstParameter/LastParameter - only Part.Edge does.
-    # discretize() walks the whole wire and returns evenly spaced points in order.
     N = SHEER_SAMPLES
     try:
         sheer_pts = list(sheer_wire.discretize(Number=N + 1))
@@ -343,32 +334,37 @@ def build_deck_from_sheer(hull_shape, div, flat, hull=None, transom_plane=None):
     bs = [max(abs(p.y), MIN_HALF_BEAM) for p in sheer_pts]
     fs = [camber_height(b, div, flat) for b in bs]
 
-    # ring 0 = the sheer line itself; its direction defines the parameter
-    # direction of all subsequent rings, so no reversing needed.
+    # Ring 0 = die Scherlinie selbst (garantiert exakte Naht zum Rumpf)
     rings = [sheer_wire]
 
-    K = 1 if flat else CAMBER_RINGS
-    for k in range(1, K + 1):
-        frac = 1.0 - k / float(K)               # 1 -> 0 as k increases
-        pts = []
-        for p, b, f in zip(sheer_pts, bs, fs):
-            y = frac * p.y
-            z = p.z + f * (1.0 - frac * frac)   # exact parabola in y/b
-            pts.append(Vector(p.x, y, z))
+    if flat:
+        # Flaches Deck: nur Mittellinie (y = 0, z = z_edge) -> gerade Regelfläche
         try:
-            c = Part.BSplineCurve()
-            c.interpolate(pts)
-            rings.append(c.toShape())
+            c_crown = Part.BSplineCurve()
+            c_crown.interpolate([Vector(p.x, 0.0, p.z) for p in sheer_pts])
+            rings.append(c_crown.toShape())
+            shape = Part.makeLoft(rings, False, True, False)
+        except Exception:
+            return None, None
+    else:
+        # Glattes Parabel-Deck über 3 Längskurven (Grad 2):
+        # 1. Scherlinie (y = b,   z = z_edge)
+        # 2. Viertel-Balken-Linie (y = 0.5*b, z = z_edge + 0.75*f) -> exakter Parabelpunkt!
+        # 3. Mittschiffslinie (y = 0, z = z_edge + f)
+        mid_pts   = [Vector(p.x, 0.5 * p.y, p.z + 0.75 * f) for p, f in zip(sheer_pts, fs)]
+        crown_pts = [Vector(p.x, 0.0,       p.z + f)        for p, f in zip(sheer_pts, fs)]
+        try:
+            c_mid = Part.BSplineCurve()
+            c_mid.interpolate(mid_pts)
+            c_crown = Part.BSplineCurve()
+            c_crown.interpolate(crown_pts)
+            rings.extend([c_mid.toShape(), c_crown.toShape()])
+
+            # ruled=False, degMax=2: interpoliert alle 3 Kurven glatt als Parabel
+            shape = Part.makeLoft(rings, False, False, False, 2)
         except Exception:
             return None, None
 
-    try:
-        # ruled=True: der Loft geht durch alle Ringe EXAKT hindurch.
-        # Ring 0 ist die Rumpf-Oberkante, damit ist die Deck-Aussenkante
-        # bitgenau dieselbe Kurve wie die Rumpfkante -> Naht schliesst.
-        shape = Part.makeLoft(rings, False, True, False)
-    except Exception:
-        return None, None
     if shape is None or shape.isNull() or not shape.Faces:
         return None, None
 
@@ -378,6 +374,7 @@ def build_deck_from_sheer(hull_shape, div, flat, hull=None, transom_plane=None):
             f_max, x_max, beam_max = f, p.x, 2.0 * b
     info = {"n": len(sheer_pts), "f_max": f_max, "x_max": x_max, "beam_max": beam_max}
     return shape, info
+
 
 
 # keep the old name as an alias (nothing else in the codebase calls it,

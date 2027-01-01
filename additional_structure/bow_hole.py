@@ -156,7 +156,7 @@ def _build_bow_plate(hull):
     if len(pts) < 2:
         return None
     deg = int(hull.Degree)
-    poles = bool(hull.ControlPoints)
+    poles = bool(getattr(hull, "ControlPoints", True))
 
     def _as_edge(shape):
         if shape is None:
@@ -747,6 +747,15 @@ def _bop_clean(shp):
     except Exception:
         return False
 
+def _bop_detail(shp):
+    if shp is None or shp.isNull():
+        return "null"
+    try:
+        shp.check(True)
+        return "OK"
+    except Exception as e:
+        return " ".join(str(e).split())[:200]
+
 
 def _repair_solid(solid, log):
     """BOP-geprüftes Solid zurückgeben oder None. Repariert per fix()-Staffel;
@@ -953,53 +962,57 @@ def make_watertight(doc, log=None, fuse=True):
         o.Shape = half_solid
         doc.recompute()
         return half_solid
-    log.append("5. Full solid by sewing half shell + mirror image (no boolean) ...")
-    full = _full_by_sewing(half_shell, half_solid, log)
 
-    # 6a) Falls _full_by_sewing nichts Brauchbares liefert: zuerst per fuse aus beiden Hälften bauen
-    if full is None or full.isNull() or full.Volume <= 1e-6:
-        log.append("6a. Fallback: fuse() der beiden Hälften ...")
+
+
+    log.append("5. Full solid ...")
+    full = None
+
+    # _full_by_sewing ist extrem schnell, erzeugt aber bei breitem Bug (not on_centre)
+    # doppelte y=0 Kanten an der Bugplatte. Daher nur nutzen, wenn BOP-sauber.
+    cand_sew = _full_by_sewing(half_shell, half_solid, log)
+    if cand_sew is not None and _bop_clean(cand_sew):
+        full = cand_sew
+        log.append("   Full solid via sewing: BOP-Check OK.")
+    else:
+        if cand_sew is not None:
+            log.append("   Sewing-Solid nicht BOP-sauber -> nutze Boolean fuse() ...")
         mirrored = _mirror_solid(half_solid, log)
         if mirrored is not None:
-            full = _fuse_halfs(half_solid, mirrored, log)
-
-    # 6b) BOP-Check & Reparatur
-    log.append("6b. BOP-Check des vollen Solids ...")
-    if full is not None and not full.isNull() and full.Volume > 1e-6:
-        repaired = _repair_solid(full, log)
-        if repaired is not None and repaired.Volume >= full.Volume * 0.99:
-            full = repaired
-        elif repaired is None:
-            msg = ("WARNING: ship_solid besteht den BOP-Check NICHT - Boolean-"
-                   "Operationen darauf koennen versagen. (STRICT_BOP=True zum "
-                   "Abbrechen.)")
-            log.append("   " + msg)
-            App.Console.PrintWarning(msg + "\n")
-            if STRICT_BOP:
-                raise ValueError("BOP-Check fehlgeschlagen.")
-
-    # 6c) Falls immer noch nicht BOP-sauber: Fuzzy-Boolean-Fuse als letzter Fallback
-    if not _bop_clean(full):
-        log.append("6c. Fallback: fuse() mit Fuzzy-Toleranz %g mm ..." % FUZZY_BOOL)
-        mirrored = _mirror_solid(half_solid, log)
-        if mirrored is not None:
-            try:
-                fused = half_solid.fuse(mirrored, FUZZY_BOOL)
-                sols = [x for x in fused.Solids if x.Volume > 1e-6]
-                cand = max(sols, key=lambda x: x.Volume) if sols else None
-                if cand is not None:
-                    repaired_cand = _repair_solid(cand, log)
-                    full = repaired_cand if repaired_cand is not None else cand
-            except Exception as e:
-                log.append("   Fuzzy-fuse fehlgeschlagen: %s" % e)
+            for fuz in (0.0, FUZZY_BOOL):
+                try:
+                    fused = half_solid.fuse(mirrored, fuz) if fuz > 0 else half_solid.fuse(mirrored)
+                    sols = [x for x in fused.Solids if x.Volume > 1e-6]
+                    cand = max(sols, key=lambda x: x.Volume) if sols else None
+                    if cand is not None and cand.Volume >= 0.99 * (2.0 * half_solid.Volume):
+                        repaired = _repair_solid(cand, log)
+                        if repaired is not None:
+                            full = repaired
+                            log.append("   Boolean fuse(fuzzy=%g): BOP-Check OK." % fuz)
+                            break
+                        elif full is None:
+                            full = cand
+                except Exception as e:
+                    log.append("   fuse(fuzzy=%g) fehlgeschlagen: %s" % (fuz, e))
 
     if full is None or full.isNull() or full.Volume <= 1e-6:
         raise ValueError("Konnte kein gültiges volles Solid erzeugen.")
 
+    # Coplanare Mittelnaht (Deck / Spiegel) entfernen, sofern BOP-sauber
+    try:
+        cleaned = full.removeSplitter()
+        if (cleaned is not None and not cleaned.isNull()
+                and abs(cleaned.Volume - full.Volume) <= 0.001 * full.Volume
+                and _bop_clean(cleaned)):
+            log.append("   removeSplitter(): Flächen von %d auf %d reduziert."
+                       % (len(full.Faces), len(cleaned.Faces)))
+            full = cleaned
+    except Exception:
+        pass
+
     if not _bop_clean(full):
-        msg = ("WARNING: ship_solid besteht den BOP-Check NICHT - Boolean-"
-               "Operationen darauf können versagen. "
-               "(STRICT_BOP=True zum Abbrechen.)")
+        msg = ("WARNING: ship_solid besteht den BOP-Check NICHT (%s)."
+               % _bop_detail(full))
         log.append("   " + msg)
         App.Console.PrintWarning(msg + "\n")
         if STRICT_BOP:
@@ -1137,9 +1150,15 @@ class BowHolePanel:
         except Exception:
             self.status.setText("Check failed:\n" + traceback.format_exc())
 
+    def _set_buttons_enabled(self, enabled):
+        self.b_check.setEnabled(enabled)
+        self.b_half.setEnabled(enabled)
+        self.b_make.setEnabled(enabled)
+
     def _run(self, fuse):
         self.status.setText("")
         self.log.clear()
+        self._set_buttons_enabled(False)
         log = []
         try:
             solid = make_watertight(self.doc, log, fuse=fuse)
@@ -1154,6 +1173,9 @@ class BowHolePanel:
             self._append("")
             self._append("ERROR: %s" % e)
             self.status.setText(str(e))
+        finally:
+            self._set_buttons_enabled(True)
+
 
     def on_make(self):
         self._run(fuse=True)

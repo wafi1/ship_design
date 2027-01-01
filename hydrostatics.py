@@ -29,6 +29,7 @@ GZ curve:
     automation), so the GZ curve matches the loading condition the
     user actually wants to assess.
 """
+import datetime
 import math
 import os
 import tempfile
@@ -451,22 +452,52 @@ def build_panto_table(frames, z0_m, z1_m, dz_m, roll_angles):
 # ---------------------------------------------------------------------------
 # Spreadsheet I/O
 # ---------------------------------------------------------------------------
-def _replace_sheet(doc, name, headers, rows, group=None):
-    if doc.getObject(name):
-        doc.removeObject(name)
-    sh = doc.addObject("Spreadsheet::Sheet", name)
-    for c, h in enumerate(headers):
-        cell = chr(65 + c) + '1'
-        sh.set(cell, str(h))
-    for r, row in enumerate(rows, start=2):
-        for c, v in enumerate(row):
-            cell = chr(65 + c) + str(r)
-            if isinstance(v, (int, float)):
-                sh.set(cell, f"{v:.6g}")
-            else:
-                sh.set(cell, str(v))
-    if group:
+def _col_name(c):
+    """0 -> 'A', 25 -> 'Z', 26 -> 'AA' (many roll angles need more than 26 columns)."""
+    name = ''
+    c += 1
+    while c:
+        c, r = divmod(c - 1, 26)
+        name = chr(65 + r) + name
+    return name
+
+
+def _replace_sheet(doc, name, headers, rows, group=None, title='', info=()):
+    """Create or refresh a spreadsheet inside the document.
+
+    An existing sheet is cleared and refilled (not deleted), so expressions and
+    TechDraw views that refer to it keep working.
+    Layout: title, info lines, empty row, header row, data."""
+    sh = doc.getObject(name)
+    if sh is None:
+        sh = doc.addObject("Spreadsheet::Sheet", name)
+    else:
+        sh.clearAll()
+    if group and sh not in group.Group:
         group.addObject(sh)
+
+    # leading apostrophe = plain text, never parsed as unit or formula
+    sh.set('A1', "'" + (title or name))
+    sh.setStyle('A1', 'bold')
+    r = 2
+    for line in info:
+        sh.set('A%d' % r, "'" + line)
+        r += 1
+    r += 1                                   # empty row
+    head_row = r
+    for c, h in enumerate(headers):
+        col = _col_name(c)
+        sh.set('%s%d' % (col, head_row), "'" + str(h))
+        sh.setColumnWidth(col, 110)
+    last = _col_name(len(headers) - 1)
+    sh.setStyle('A%d:%s%d' % (head_row, last, head_row), 'bold')
+    for i, row in enumerate(rows, start=head_row + 1):
+        for c, v in enumerate(row):
+            cell = '%s%d' % (_col_name(c), i)
+            if isinstance(v, (int, float)):
+                sh.set(cell, '%.10g' % v)
+            else:
+                sh.set(cell, "'" + str(v))
     return sh
 
 
@@ -875,6 +906,25 @@ class HydrostaticsTaskPanel:
             return None
         return z0, z1, dz, n_rows
 
+    def _write_sheet(self, name, title, headers, rows, info=()):
+        """Write a table into the group 'Hydrostatics' and show it."""
+        group = self.doc.getObject("Hydrostatics")
+        if group is None:
+            group = self.doc.addObject("App::DocumentObjectGroup", "Hydrostatics")
+            group.Label = "Hydrostatics"
+        ship = self.ship_combo.currentData()
+        head = ["Ship model: %s    Frames: %d    Calculated: %s" % (
+            ship.Label if ship is not None else "-", len(self.frames),
+            datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))] + list(info)
+        sh = _replace_sheet(self.doc, name, headers, rows, group, title, head)
+        self.doc.recompute()
+        try:
+            sh.ViewObject.doubleClicked()          # open the sheet as a tab
+        except Exception as e:
+            self._log(f"  Sheet created, open it in the tree ({e}).")
+        self._log(f"  → sheet '{name}' written ({len(rows)} rows). "
+                  f"Save the document to keep it.")
+
     # ---- Actions ----
     def _extract(self):
         ship = self.ship_combo.currentData()
@@ -911,14 +961,10 @@ class HydrostaticsTaskPanel:
                                           self.lpp.value())
         self.hydro_headers, self.hydro_rows = headers, rows
 
-        group = self.doc.getObject("Hydrostatics")
-        if group is None:
-            group = self.doc.addObject("App::DocumentObjectGroup",
-                                       "Hydrostatics")
-            group.Label = "Hydrostatics"
-        _replace_sheet(self.doc, "HydrostaticCurves", headers, rows, group)
-        self.doc.recompute()
-        self._log(f"  → {len(rows)} rows saved to 'HydrostaticCurves'.")
+        mct_len = ("%.3f m (Lpp)" % self.lpp.value()) if self.lpp.value() > 0 else "waterline length"
+        self._write_sheet("HydrostaticCurves", "Hydrostatic curves", headers, rows,
+                          ["Draft above keel. Length for MCT: " + mct_len,
+                           "LCB, LCF: x position in model coordinates"])
         self._export("hydrostatic_curves.xlsx", "Hydrostatics", headers, rows)
         if rows:
             last = rows[-1]
@@ -940,15 +986,8 @@ class HydrostaticsTaskPanel:
         headers, rows = build_panto_table(self.frames, z0, z1, dz, angles)
         self.panto_headers, self.panto_rows = headers, rows
 
-        group = self.doc.getObject("Hydrostatics")
-        if group is None:
-            group = self.doc.addObject("App::DocumentObjectGroup",
-                                       "Hydrostatics")
-            group.Label = "Hydrostatics"
-        _replace_sheet(self.doc, "PantokarenenCurves", headers, rows, group)
-        self.doc.recompute()
-        self._log(f"  → {len(rows)} rows × {len(angles)} angles saved "
-                  f"to 'PantokarenenCurves'.")
+        self._write_sheet("PantokarenenCurves", "Cross curves of stability (KN)",
+                          headers, rows, ["Draft above keel, KN in m, fixed trim"])
         self._export("pantokarenen.xlsx", "Pantokarenen", headers, rows)
 
     def _compute_gz(self):
@@ -977,13 +1016,8 @@ class HydrostaticsTaskPanel:
         for a, gz_m in gz:
             kn_m = gz_m + kg_m * math.sin(math.radians(a))
             rows.append([float(a), round(kn_m, 4), round(gz_m, 4)])
-        group = self.doc.getObject("Hydrostatics")
-        if group is None:
-            group = self.doc.addObject("App::DocumentObjectGroup",
-                                       "Hydrostatics")
-            group.Label = "Hydrostatics"
-        _replace_sheet(self.doc, "GZCurve", headers, rows, group)
-        self.doc.recompute()
+        self._write_sheet("GZCurve", "GZ curve", headers, rows,
+                          ["Draft: %.3f m    KG: %.3f m" % (draft_m, kg_m)])
 
         self._log("  phi [deg]    KN [m]     GZ [m]")
         for a, kn_m, gz_m in rows:
