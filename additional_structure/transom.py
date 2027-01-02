@@ -318,7 +318,7 @@ def build_plate(hull, o):
     hs, he = _wire_ends(hull_chain)
     ds, de = _wire_ends(deck_chain)
     if hs is None or he is None or ds is None or de is None:
-        raise ValueError("Schnittkurve ohne Endpunkte.")
+        raise ValueError("Cut curve has no end points.")
 
     def _cl(a, b):
         return a if abs(a.y) < abs(b.y) else b
@@ -350,10 +350,10 @@ def build_plate(hull, o):
                         p_sheer_d = alt_sheer
                         gap = alt_gap
         except Exception:
-            App.Console.PrintWarning("build_plate: Deck-Fallback fehlgeschlagen.\n")
+            App.Console.PrintWarning("build_plate: deck fallback failed.\n")
 
     if gap > SHEER_GAP_HARD:
-        raise ValueError("Hull- und Deck-Schnittkurve liegen %.3f mm auseinander." % gap)
+        raise ValueError("Hull and deck cut curves are %.3f mm apart." % gap)
 
     cl = Part.LineSegment(p_keel, p_crown).toShape()
     all_edges = _dedupe_edges([cl] + list(deck_chain.Edges) + list(hull_chain.Edges))
@@ -362,11 +362,11 @@ def build_plate(hull, o):
 
     groups = Part.sortEdges(all_edges)
     if not groups:
-        raise ValueError("Part.sortEdges() fand keinen Loop.")
+        raise ValueError("Part.sortEdges() found no closed loop.")
     wire = Part.Wire(max(groups, key=lambda grp: len(grp)))
     face = Part.Face(wire)
     if not face.isValid():
-        raise ValueError("Part.Face() lieferte ein invalides Face.")
+        raise ValueError("Part.Face() returned an invalid face.")
     return face
 
 
@@ -403,9 +403,9 @@ class TransomPanel:
         unit = hull_mod.UNIT
         x0 = float(o.XDeck) / unit if (o is not None and hasattr(o, "XDeck")) else 0.0
 
-        box = QtWidgets.QGroupBox("Transom (senkrechte Platte, schneidet Rumpf/Deck)")
+        box = QtWidgets.QGroupBox("Transom (vertical plate, trims hull and deck)")
         g = QtWidgets.QGridLayout(box)
-        g.addWidget(QtWidgets.QLabel("x-Position des Spiegels:"), 0, 0)
+        g.addWidget(QtWidgets.QLabel("Transom x position:"), 0, 0)
         self.xs = QtWidgets.QDoubleSpinBox()
         self.xs.setRange(-1000.0, 100000.0)
         self.xs.setDecimals(3)
@@ -430,8 +430,8 @@ class TransomPanel:
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
         self.info = QtWidgets.QLabel(
-            "Senkrechte Platte an x. Die Ausformung (Radius/Torus) erfolgt spaeter\n"
-            "im Add-ons-Panel am fertigen Solid. Dimensions in m.")
+            "Vertical plate at x. Shaping (radius/torus) is done later\n"
+            "on the finished solid in the Add-ons panel. Dimensions in m.")
         self.info.setWordWrap(True)
         lay.addWidget(self.info)
         lay.addStretch(1)

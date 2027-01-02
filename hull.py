@@ -31,6 +31,8 @@ import FreeCADGui as Gui
 import Part
 from FreeCAD import Vector
 
+import hull_templates
+
 try:
     from PySide import QtWidgets, QtCore
 except ImportError:
@@ -307,7 +309,13 @@ def cubic_M(u, v, e0, slope0, e1, slope1):
     return M
 
 
+class Slopes(list):
+    """Marks a column that holds slopes (shape preserving) instead of second derivatives."""
+
+
 def cubic_eval(u, v, M, t):
+    if isinstance(M, Slopes):
+        return hermite_eval(u, v, M, t)
     n = len(u)
     i = n - 2
     for j in range(n - 1):
@@ -368,6 +376,7 @@ def make_columns(curves, code):
     n_pt = len(curves[0][1])
     e_first, e_last = curves[0][2], curves[-1][2]
     s0, s1 = bool(code & 1), bool(code & 2)
+    fair = bool(code & 4)          # shape preserving: no ripples next to a parallel midbody
     cols = []
     for k in range(n_pt):
         xs = [c[1][k].x for c in curves]
@@ -375,7 +384,9 @@ def make_columns(curves, code):
         zs = [c[1][k].z for c in curves]
         cols.append((xs, ys, zs,
                      pchip_slopes(u, xs),                       # x: monotone, no overshoot/fold
+                     Slopes(pchip_slopes(u, ys)) if fair else
                      cubic_M(u, ys, e_first[k].y, s0, e_last[k].y, s1),
+                     Slopes(pchip_slopes(u, zs)) if fair else
                      cubic_M(u, zs, e_first[k].z, s0, e_last[k].z, s1)))
     return u, cols
 
@@ -659,7 +670,14 @@ def rebuild(hull, active=None, point=None):
     poles = bool(hull.ControlPoints)
     msg = ""
     shapes = []
+    # table from scratch: a curve with all y = z = 0 has not been filled in yet
+    empty = [all(abs(v.y) < 1e-9 and abs(v.z) < 1e-9 for v in p) for _, p, _m in curves]
     try:
+        if any(empty):
+            hull.Shape = Part.Shape()
+            shapes = [Part.Shape() if e else curve_shape(p, deg, poles)
+                      for (_, p, _m), e in zip(curves, empty)]
+            raise ValueError(f"{sum(empty)} curve(s) still empty, enter y / z values")
         shapes = [curve_shape(p, deg, poles) for _, p, _m in curves]
         shape, note = build_hull_shape(curves, deg, poles, shapes, int(hull.EndCode))
         shape, tnote = trim_aft(hull, shape)
@@ -697,10 +715,11 @@ def rebuild(hull, active=None, point=None):
         hull.Shape = shape
         msg = note or tnote
     except Exception as e:
-        msg = f"Loft failed: {e}"
-        App.Console.PrintError(msg + "\n")
+        msg = str(e) if any(empty) else f"Loft failed: {e}"
+        if not any(empty):
+            App.Console.PrintError(msg + "\n")
     try:
-        items = list(shapes) + [Part.Vertex(v) for _, p, _m in curves for v in p]
+        items = [c for c in shapes if not c.isNull()] + [Part.Vertex(v) for _, p, _m in curves for v in p]
         ensure(doc, "SupportCurves").Shape = Part.makeCompound(items)
         act = ensure(doc, "ActiveCurve")
         if active is not None and 0 <= active < len(shapes):
@@ -921,6 +940,14 @@ class HullPanel:
         self.form = QtWidgets.QWidget()
         self.form.setWindowTitle("Hull – Support points")
         lay = QtWidgets.QVBoxLayout(self.form)
+
+        b_new = QtWidgets.QPushButton("New hull from concept …")
+        b_new.clicked.connect(self.on_concept)
+        lay.addWidget(b_new)
+
+        b_scratch = QtWidgets.QPushButton("Design from scratch …")
+        b_scratch.clicked.connect(self.on_scratch)
+        lay.addWidget(b_scratch)
 
         btn = QtWidgets.QPushButton("Import AutoYacht file …")
         btn.clicked.connect(self.on_import)
@@ -1438,7 +1465,8 @@ class HullPanel:
         self.update_comb()
 
     def on_end(self, _i=0):
-        self.hull.EndCode = self.endA.currentIndex() + 2 * self.endB.currentIndex()
+        self.hull.EndCode = (self.endA.currentIndex() + 2 * self.endB.currentIndex()
+                             + (int(self.hull.EndCode) & 4))
         self.build_editor()
 
     def on_curve(self, _i=0):
@@ -1549,6 +1577,49 @@ class HullPanel:
             return
         self._points_changed(new, f"Point P{k + 1} deleted from all curves.")
 
+    def on_concept(self):
+        res = hull_templates.ask(self.form, QtWidgets)
+        if res is None:
+            return
+        key, L, B, T, D, R, pmb = res
+        if key == "sy":
+            raw, code = hull_templates.scale_demo(DEMO, L, B, T, D)
+        else:
+            raw, code = hull_templates.generate(key, L, B, T, D, R, pmb)
+        curves = [(t, [Vector(x * UNIT, y * UNIT, z * UNIT) for x, y, z in pts], [Vector() for _ in pts])
+                  for t, pts in raw]
+        self._load_curves(curves, DEGREE, code)
+        self.set_view(1, lock=False)
+        self.note.setText(f"New hull: {len(curves)} curves, {len(curves[0][1])} points each. (Dimensions in m)")
+
+    def on_scratch(self):
+        res = hull_templates.ask_scratch(self.form, QtWidgets)
+        if res is None:
+            return
+        raw, code = res
+        curves = [(t, [Vector(x * UNIT, y * UNIT, z * UNIT) for x, y, z in pts], [Vector() for _ in pts])
+                  for t, pts in raw]
+        self._load_curves(curves, DEGREE, code)
+        self.note.setText(f"Empty table: {len(curves)} curves, {len(curves[0][1])} points each. "
+                          "P1 = keel, last point = deck. (Dimensions in m)")
+
+    def _load_curves(self, curves, degree, code):
+        """Replace all support curves of the hull and refresh the panel."""
+        set_curves(self.hull, curves)
+        self.hull.Degree = degree
+        self.hull.ControlPoints = True
+        self.hull.EndCode = code
+        self.curves = get_curves(self.hull)
+        for w, val in ((self.degBox, degree - 1), (self.endA, code & 1), (self.endB, (code >> 1) & 1)):
+            w.blockSignals(True)
+            w.setCurrentIndex(val)
+            w.blockSignals(False)
+        self.ctrl.blockSignals(True)
+        self.ctrl.setChecked(True)
+        self.ctrl.blockSignals(False)
+        self.sel_pt = 0
+        self.fill_curves(0)
+
     def on_import(self):
         res = QtWidgets.QFileDialog.getOpenFileName(
             self.form, "Select AutoYacht file", "", "All files (*)")
@@ -1569,20 +1640,7 @@ class HullPanel:
         except Exception as e:
             self.status.setText(f"Import failed: {e}")
             return
-        set_curves(self.hull, curves)
-        self.hull.Degree = degree
-        self.hull.ControlPoints = True
-        self.hull.EndCode = code
-        self.curves = get_curves(self.hull)
-        for w, val in ((self.degBox, degree - 1), (self.endA, code & 1), (self.endB, (code >> 1) & 1)):
-            w.blockSignals(True)
-            w.setCurrentIndex(val)
-            w.blockSignals(False)
-        self.ctrl.blockSignals(True)
-        self.ctrl.setChecked(True)
-        self.ctrl.blockSignals(False)
-        self.sel_pt = 0
-        self.fill_curves(0)
+        self._load_curves(curves, degree, code)
         self.note.setText(
             f"Imported: {name}, {len(curves)} curves, order {degree}. Edge codes from the file tail "
             f"'{' '.join(tail)}' GUESSED (positions 3/4): please compare with AutoYacht. (Dimensions in m)")
